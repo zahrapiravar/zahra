@@ -33,10 +33,16 @@ FEEDS = (
 
 STATE_PATH = Path("data/posted.json")
 
-MIN_IMAGE_WIDTH = 1200
+# Image settings
+MIN_IMAGE_WIDTH = 600
+PREFERRED_IMAGE_WIDTH = 800
 MAX_IMAGE_BYTES = 9 * 1024 * 1024
-MAX_IMAGE_CANDIDATES = 5
+MAX_IMAGE_CANDIDATES = 8
 
+# Number of news articles
+ARTICLES_PER_RUN = 5
+
+# Gemini model
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
     "gemini-3.5-flash-lite"
@@ -199,7 +205,10 @@ def image_candidates(entry: dict) -> list[tuple[str, int]]:
 
     return sorted(
         unique.items(),
-        key=lambda item: item[1],
+        key=lambda item: (
+            item[1] >= PREFERRED_IMAGE_WIDTH,
+            item[1]
+        ),
         reverse=True
     )
 
@@ -222,6 +231,8 @@ def download_large_image(
 
         checked += 1
 
+        response = None
+
         try:
 
             response = HTTP.get(
@@ -238,7 +249,6 @@ def download_large_image(
             ).lower()
 
             if content_type and not content_type.startswith("image/"):
-                response.close()
                 continue
 
             content_length = response.headers.get(
@@ -249,7 +259,6 @@ def download_large_image(
 
                 try:
                     if int(content_length) > MAX_IMAGE_BYTES:
-                        response.close()
                         continue
                 except ValueError:
                     pass
@@ -269,8 +278,6 @@ def download_large_image(
 
                 chunks.append(chunk)
 
-            response.close()
-
             if total > MAX_IMAGE_BYTES:
                 continue
 
@@ -288,8 +295,7 @@ def download_large_image(
 
                     if width < MIN_IMAGE_WIDTH:
                         print(
-                            f"Rejected small image: {width}x{height}",
-                            file=sys.stderr
+                            f"Rejected small image: {width}x{height}"
                         )
                         continue
 
@@ -337,7 +343,10 @@ def download_large_image(
                 file=sys.stderr
             )
 
-            continue
+        finally:
+
+            if response is not None:
+                response.close()
 
     return None
 
@@ -458,19 +467,15 @@ def fetch_articles() -> list[dict[str, Any]]:
 
             candidates = image_candidates(entry)
 
-            if not candidates:
-                continue
+            photo = None
 
-            photo = download_large_image(candidates)
+            if candidates:
+                photo = download_large_image(candidates)
 
             if photo is None:
-
                 print(
-                    f"No image with minimum width "
-                    f"{MIN_IMAGE_WIDTH}px: {link}"
+                    f"No suitable image; article will be sent without photo: {link}"
                 )
-
-                continue
 
             articles[key] = {
                 "id": key,
@@ -613,52 +618,51 @@ def send_article(
         f"منبع: {article['url']}"
     )[:700]
 
-    summary_limit = max(
-        0,
-        1024 - len(title) - len(source_line) - 4
-    )
-
-    caption = (
-        f"{title}\n\n"
-        f"{summary[:summary_limit]}\n\n"
-        f"{source_line}"
-    )
-
     endpoint = (
         f"https://api.telegram.org/bot{token}"
     )
 
-    photo = article["image"]
+    photo = article.get("image")
 
-    photo_response = HTTP.post(
-        f"{endpoint}/sendPhoto",
+    if photo is not None:
 
-        data={
-            "chat_id": channel,
-            "caption": caption,
-        },
+        caption = (
+            f"{title}\n\n"
+            f"{summary[:max(0, 1024 - len(title) - len(source_line) - 4)]}\n\n"
+            f"{source_line}"
+        )
 
-        files={
-            "photo": (
-                photo["filename"],
-                photo["data"],
-                "image/jpeg" if photo["filename"].endswith(".jpg")
-                else "image/png" if photo["filename"].endswith(".png")
-                else "image/webp",
-            )
-        },
+        photo_response = HTTP.post(
+            f"{endpoint}/sendPhoto",
 
-        timeout=60
-    )
+            data={
+                "chat_id": channel,
+                "caption": caption,
+            },
 
-    if response_succeeded(photo_response):
-        return
+            files={
+                "photo": (
+                    photo["filename"],
+                    photo["data"],
+                    "image/jpeg" if photo["filename"].endswith(".jpg")
+                    else "image/png" if photo["filename"].endswith(".png")
+                    else "image/webp",
+                )
+            },
 
-    print(
-        f"Telegram image upload failed: "
-        f"{photo_response.text[:500]}",
-        file=sys.stderr
-    )
+            timeout=60
+        )
+
+        if response_succeeded(photo_response):
+            return
+
+        print(
+            f"Telegram image upload failed: "
+            f"{photo_response.text[:500]}",
+            file=sys.stderr
+        )
+
+    # Send text if no image exists or image upload fails.
 
     message = (
         f"{title}\n\n"
@@ -746,27 +750,28 @@ def main() -> None:
 
     print("Fetching science news...")
 
+    all_articles = fetch_articles()
+
     candidates = [
         article
-        for article in fetch_articles()
+        for article in all_articles
         if article["id"] not in already_posted
     ]
 
     print(
-        f"Found {len(candidates)} new articles "
-        "with images at least 1200 pixels wide."
+        f"Found {len(candidates)} new articles ready for publishing."
     )
 
-    if len(candidates) < 5:
-
+    if not candidates:
         raise RuntimeError(
-            f"Only {len(candidates)} recent, unseen articles "
-            "with high-resolution images were found; 5 are required."
+            "No recent, unseen articles were found."
         )
+
+    selected = candidates[:ARTICLES_PER_RUN]
 
     sent = 0
 
-    for article in candidates[:5]:
+    for article in selected:
 
         print(
             f"Translating: {article['title']}"
@@ -791,14 +796,14 @@ def main() -> None:
         sent += 1
 
         print(
-            f"Posted {sent}/5: {article['url']}"
+            f"Posted {sent}/{len(selected)}: {article['url']}"
         )
 
-        if sent < 5:
+        if sent < len(selected):
             time.sleep(2)
 
     print(
-        "Successfully published all five science stories."
+        f"Successfully published {sent} science stories."
     )
 
 
