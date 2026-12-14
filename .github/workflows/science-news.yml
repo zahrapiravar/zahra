@@ -2,7 +2,8 @@ name: Daily Persian science news
 
 on:
   schedule:
-    - cron: "30 8 * * *" # 12:00 Tehran time (UTC+3:30)
+    - cron: "30 8 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
