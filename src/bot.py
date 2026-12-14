@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import os
 import re
@@ -9,6 +8,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import escape, unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -41,12 +41,19 @@ class ImageParser(HTMLParser):
                 self.urls.append(value)
 
 
+class TextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
 def clean_text(value: str) -> str:
-    parser = ImageParser()
+    parser = TextParser()
     parser.feed(value or "")
-    text = re.sub(r"<[^>]+>", " ", value or "")
-    text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", unescape(" ".join(parser.parts))).strip()
 
 
 def valid_https_url(value: str) -> bool:
@@ -68,13 +75,13 @@ def image_url(entry: dict) -> str | None:
     parser = ImageParser()
     parser.feed(entry.get("summary", ""))
     candidates.extend(parser.urls)
-    for candidate in candidates:
-        if valid_https_url(candidate):
-            return candidate
-    return None
+    return next((candidate for candidate in candidates if valid_https_url(candidate)), None)
 
 
 def article_date(entry: dict) -> datetime | None:
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed:
+        return datetime(*parsed[:6], tzinfo=timezone.utc)
     value = entry.get("published") or entry.get("updated")
     if not value:
         return None
@@ -91,11 +98,16 @@ def fetch_articles() -> list[dict[str, str]]:
     articles: dict[str, dict[str, str]] = {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=14)
     for feed_url in FEEDS:
-        response = HTTP.get(feed_url, timeout=25)
-        response.raise_for_status()
+        try:
+            response = HTTP.get(feed_url, timeout=25)
+            response.raise_for_status()
+        except requests.RequestException as error:
+            print(f"Could not fetch RSS feed {feed_url}: {error}", file=sys.stderr)
+            continue
         feed = feedparser.parse(response.content)
         if feed.bozo and not feed.entries:
-            raise RuntimeError(f"Could not parse RSS feed: {feed_url}")
+            print(f"Could not parse RSS feed: {feed_url}", file=sys.stderr)
+            continue
         for entry in feed.entries:
             link = entry.get("link", "").strip()
             title = clean_text(entry.get("title", ""))
@@ -115,8 +127,9 @@ def fetch_articles() -> list[dict[str, str]]:
                 "url": link,
                 "image": photo,
                 "source": urlparse(link).netloc.removeprefix("www."),
+                "published_at": published.isoformat() if published else "",
             })
-    return list(articles.values())
+    return sorted(articles.values(), key=lambda article: article["published_at"], reverse=True)
 
 
 def translate(article: dict[str, str], api_key: str) -> tuple[str, str]:
@@ -130,7 +143,7 @@ def translate(article: dict[str, str], api_key: str) -> tuple[str, str]:
     )
     response = HTTP.post(
         endpoint,
-        params={"key": api_key},
+        headers={"x-goog-api-key": api_key},
         json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2}},
         timeout=45,
     )
@@ -148,30 +161,41 @@ def translate(article: dict[str, str], api_key: str) -> tuple[str, str]:
         raise RuntimeError("Gemini returned an invalid translation response") from error
 
 
+def response_succeeded(response: requests.Response) -> bool:
+    if not response.ok:
+        return False
+    try:
+        return response.json().get("ok") is True
+    except ValueError:
+        return False
+
+
 def send_article(article: dict[str, str], title: str, summary: str, token: str, channel: str) -> None:
-    caption = (
-        f"<b>{html.escape(title)}</b>\n\n"
-        f"{html.escape(summary)}\n\n"
-        f"<a href=\"{html.escape(article['url'], quote=True)}\">منبع: {html.escape(article['source'])}</a>"
-    )
+    title = title[:180]
+    source_line = f"منبع: {article['url']}"[:700]
+    summary_limit = max(0, 1024 - len(title) - len(source_line) - 4)
+    caption = f"{title}\n\n{summary[:summary_limit]}\n\n{source_line}"
     endpoint = f"https://api.telegram.org/bot{token}"
     photo_response = HTTP.post(
         f"{endpoint}/sendPhoto",
-        data={"chat_id": channel, "photo": article["image"], "caption": caption[:1024], "parse_mode": "HTML"},
+        data={"chat_id": channel, "photo": article["image"], "caption": caption},
         timeout=45,
     )
-    if photo_response.ok and photo_response.json().get("ok"):
+    if response_succeeded(photo_response):
         return
 
-    detail = photo_response.text[:500]
-    print(f"Telegram could not send image for {article['url']}; trying text-only delivery: {detail}", file=sys.stderr)
+    print(
+        f"Telegram could not send image for {article['url']}; trying text-only delivery: {photo_response.text[:500]}",
+        file=sys.stderr,
+    )
+    message = f"{title}\n\n{summary[:3500]}\n\n{source_line}"
     message_response = HTTP.post(
         f"{endpoint}/sendMessage",
-        data={"chat_id": channel, "text": caption[:4096], "parse_mode": "HTML", "disable_web_page_preview": "false"},
+        data={"chat_id": channel, "text": message[:4096]},
         timeout=45,
     )
     message_response.raise_for_status()
-    if not message_response.json().get("ok"):
+    if not response_succeeded(message_response):
         raise RuntimeError(f"Telegram rejected a message: {message_response.text[:500]}")
 
 
