@@ -133,7 +133,7 @@ def fetch_articles() -> list[dict[str, str]]:
 
 
 def translate(article: dict[str, str], api_key: str) -> tuple[str, str]:
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+  model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     prompt = (
         "Translate the headline into natural Persian and summarize the article in 2-3 concise Persian sentences. "
